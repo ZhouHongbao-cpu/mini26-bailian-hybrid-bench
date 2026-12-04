@@ -1,0 +1,58 @@
+##############################################################################
+# TechBlog-Prize-Harvester / companion_repo —— 4 大工程暗坑真实复现与修复日志
+# 运行时间 (UTC): 2026-12-04 12:44:34 UTC
+# 运行环境: Python 3.14.6 | NumPy 2.4.6 | httpx 0.28.1
+##############################################################################
+
+==============================================================================
+[Pitfall 1] Latent MLA 对压缩潜向量 c_kv 错施 RoPE 导致位置相位破坏与矩阵吸收失效
+==============================================================================
+  [Buggy 复现] 错误对压缩态 c_kv 直接施加 RoPE 再经 W_uk 解压：
+    -> 注意力得分 max_abs_diff  = 6.059835
+    -> 注意力得分 mean_abs_diff = 0.890368
+    -> 捕获真实报错原文：AssertionError: MLA RoPE phase corrupted after W_uk projection! max_abs_diff=6.059835 (threshold=1e-5)
+  [Fixed 修复] 解耦内容向量 c_kv(无 RoPE) + 独立单头位置向量 k_pe(仅此施 RoPE)：
+    -> 显式解压 vs 矩阵吸收 max_abs_diff = 3.87e-07 (< 1e-5 PASS)
+    -> 全量前向 vs 增量缓存 max_abs_diff = 2.98e-07 (< 1e-5 PASS)
+
+==============================================================================
+[Pitfall 2] Aux-Loss-Free MoE 偏置混入加权融合导致输出畸变/负权 & gamma 过大震荡
+==============================================================================
+  [Buggy 复现 A] 将 biased_scores 直接用作 topk_weights 加权融合：
+    -> 输出相对漂移误差 rel_err = 0.1061 (10.61%)
+    -> 捕获真实报错原文：AssertionError: expert_bias leaked into gating weights! output_rel_err=0.1061 (10.61%), min_biased_score=-0.2182
+  [Buggy 复现 B] 无梯度偏置步长 gamma=0.60 过大导致路由来回过冲震荡：
+    -> 后 20 步平均负载标准差 = 0.1491 (剧烈锯齿震荡，无法收敛)
+  [Fixed 修复] 选人用 raw_scores+bias、加权严格只用 raw_scores + 适中步长 gamma=0.015：
+    -> 偏置泄露相对误差 = 0.0000 (零权重畸变 PASS)
+    -> 后 20 步平均负载标准差 = 0.0151 (较震荡分支收敛改善 89.88% PASS)
+
+==============================================================================
+[Pitfall 3] MTP 自推测拒收后漏调 crop_kv_cache 导致脏缓存污染与静默输出漂移
+==============================================================================
+  [Buggy 复现] 拒收分支忘记调用 crop_kv_cache(past_kvs, cur_cache_len + 1)：
+    -> 拒收触发次数 = 31 次
+    -> 首次出现输出漂移位置 = Token #3
+    -> 漂移比例 = 33/36 (91.7%)
+    -> 捕获真实报错原文：AssertionError: MTP token mismatch at pos=3 (std=7, buggy_mtp=86); total_drift=33/36 (91.7%)
+  [Fixed 修复] 拒收分支强制切片 c_kv[:, :keep_len, :] 与 k_pe[:, :, :keep_len, :]：
+    -> 同样触发拒收 35 次，np.array_equal(std_ids, fixed_ids) = True (100% 零误差 PASS)
+
+==============================================================================
+[Pitfall 4] 阿里云百炼 Qwen3 兼容接口三连暗坑（参数位/非流式400/流式NoneType/429限流）
+==============================================================================
+  [Buggy 复现 A1] OpenAI SDK 顶层直接传 enable_thinking=True：
+    -> 捕获真实报错原文：TypeError: Completions.create() got an unexpected keyword argument 'enable_thinking'
+  [Buggy 复现 A2] 开源版 Qwen3 开启 enable_thinking=True 但传 stream=False：
+    -> 捕获真实报错原文：DashScope API 错误 HTTP 400: {"error":{"code":"invalid_parameter_error","type":"invalid_request_error","message":"parameter.enable_thinking must be set to false for non-streaming calls"}}
+  [Buggy 复现 B]  流式 SSE 分片未对 reasoning_content / content 判空直接 += 拼接：
+    -> 捕获真实报错原文：TypeError: can only concatenate str (not "NoneType") to str
+  [Buggy 复现 C]  40 并发突发请求遇 25% HTTP 429 限流且无退避重试：
+    -> 请求成功率 = 31/40 (77.5%)，429 直接失败 9 次
+  [Fixed 修复] extra_body 传参 + 思考模式强开 stream=True + 判空双通道分流 + 指数退避 Jitter：
+    -> SSE 双通道分离解析：reasoning='先检查张量维度' | content='结论：需解耦 k_pe' (PASS)
+    -> 同样 25% 限流注入下，自动重试 13 次后请求成功率 = 40/40 (100.0% PASS)
+
+==============================================================================
+[SUMMARY] 全部 4 个核心暗坑 100% 真实复现并验证修复通过 (4/4 PASS)！
+==============================================================================
